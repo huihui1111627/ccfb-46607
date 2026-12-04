@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>方言地图 · 多粒度分组聚合引擎</title>
+<style>
+:root{--bd:#d8dee4;--bg:#f6f8fa;--ac:#0969da}
+*{box-sizing:border-box}
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:var(--bg);color:#1f2328}
+header{background:#24292f;color:#fff;padding:14px 22px}
+header h1{font-size:18px;margin:0}
+header .sub{font-size:12px;color:#9da7b3;margin-top:4px}
+main{max-width:1240px;margin:18px auto;padding:0 16px}
+.card{background:#fff;border:1px solid var(--bd);border-radius:8px;padding:14px 16px;margin-bottom:16px}
+textarea{width:100%;height:130px;font-family:ui-monospace,Menlo,monospace;font-size:13px;padding:8px;border:1px solid var(--bd);border-radius:6px}
+button{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:7px 18px;font-size:14px;cursor:pointer}
+button.ex{background:#fff;color:var(--ac);border:1px solid var(--bd);padding:3px 10px;font-size:12px;margin:2px}
+table{border-collapse:collapse;font-size:12.5px}
+th,td{border:1px solid var(--bd);padding:4px 8px;text-align:left;white-space:nowrap}
+th{background:var(--bg)}
+.aggnull{color:#9a6700;background:#fff8e6}
+.datanull{color:#cf222e}
+.note{font-size:12.5px;color:#57606a;margin:2px 0}
+.chain{border:1px solid var(--bd);border-radius:6px;margin:10px 0;padding:10px}
+.chain h3{margin:0 0 6px;font-size:14px}
+.tabs button{background:#fff;color:#1f2328;border:1px solid var(--bd);border-bottom:0;border-radius:6px 6px 0 0;padding:5px 14px;font-size:13px}
+.tabs button.on{background:var(--bg);font-weight:600}
+.tab{overflow-x:auto}
+.err{color:#cf222e;white-space:pre-wrap}
+.stat{font-size:12.5px;color:#57606a}
+h2{font-size:15px;margin:4px 0 10px}
+</style>
+</head>
+<body>
+<header>
+<h1>方言词典编纂 · 多粒度分组聚合查询引擎</h1>
+<div class="sub" id="hdrsub">加载中…</div>
+</header>
+<main>
+<div class="card">
+<h2>查询</h2>
+<textarea id="sql">SELECT province, county, COUNT(*) AS n, AVG(year) AS avg_year
+FROM dialect
+GROUP BY ROLLUP(province, county), CUBE(tone, age_group)
+HAVING n >= 5
+ORDER BY n DESC</textarea>
+<div id="examples"></div>
+<div style="margin-top:8px"><button id="run">执行查询</button> <span class="stat" id="statline"></span></div>
+</div>
+<div class="card" id="plancard" style="display:none">
+<h2>执行计划(分组链 · 每步行数)</h2>
+<div id="plan"></div>
+</div>
+<div class="card" id="outcard" style="display:none">
+<h2>结果</h2>
+<div id="outputs"></div>
+</div>
+</main>
+<script>
+const examples = [
+{name:"逐级上卷", q:`SELECT province, county, COUNT(*) AS n, AVG(year) AS avg_year
+FROM dialect
+GROUP BY ROLLUP(province, county), CUBE(tone, age_group)
+HAVING n >= 5
+ORDER BY n DESC`},
+{name:"全组合+分组标识过滤", q:`SELECT province, tone, GROUPING_ID(province, tone) AS gid2, COUNT(*) AS n
+FROM dialect
+GROUP BY CUBE(province, tone)
+HAVING GROUPING_ID(province, tone) <= 1
+ORDER BY gid2 DESC, n DESC`},
+{name:"分去向输出", q:`SELECT county, age_group, COUNT(*) AS n
+FROM dialect
+GROUP BY ROLLUP(county, age_group), (province)
+DELIVER (county, age_group) TO 县年龄段
+DELIVER (county) TO 县汇总
+DELIVER (province) TO 省汇总`},
+{name:"从属关系化简", q:`SELECT county, city, province, COUNT(*) AS n, MIN(year) AS earliest
+FROM dialect
+GROUP BY (county, city, province), (county), ROLLUP(province, tone)`},
+];
+function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+document.getElementById('examples').innerHTML =
+  '示例: ' + examples.map((e,i)=>`<button class="ex" data-i="${i}">${esc(e.name)}</button>`).join('');
+document.querySelectorAll('button.ex').forEach(b=>{
+  b.onclick = ()=>{ document.getElementById('sql').value = examples[+b.dataset.i].q; run(); };
+});
+async function loadSchema(){
+  const d = await (await fetch('/api/schema')).json();
+  document.getElementById('hdrsub').textContent =
+    `表 dialect · ${d.rows} 行 · 列: ${d.columns.map(c=>c.name+'('+(c.num?'数值':'文本')+')').join(' ')} · 从属关系: ${d.fds.join(' , ')}`;
+}
+async function run(){
+  const sql = document.getElementById('sql').value;
+  const resp = await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:sql})});
+  const d = await resp.json();
+  const pc = document.getElementById('plancard'), oc = document.getElementById('outcard');
+  pc.style.display='block';
+  if(!d.ok){
+    oc.style.display='none';
+    document.getElementById('statline').textContent='';
+    document.getElementById('plan').innerHTML = '<div class="err">'+esc(d.error)+'</div>';
+    return;
+  }
+  oc.style.display='block';
+  document.getElementById('statline').textContent =
+    `数据 ${d.stats.rows} 行 · 排序 ${d.stats.sorts} 次 · 累计处理 ${d.stats.rowsScanned} 行次 · ${d.stats.elapsedMs.toFixed(1)} ms`;
+  let h = d.plan.notes.map(n=>'<div class="note">· '+esc(n)+'</div>').join('');
+  d.plan.chains.forEach((c,ci)=>{
+    h += `<div class="chain"><h3>链 ${ci+1}:排序键 (${c.key.join(', ')}) · 排序 ${c.rowsSorted} 行 · 级联算出 ${c.units.length} 个粒度</h3>`;
+    h += '<table><tr><th>粒度(计算列)</th><th>来源</th><th>本步处理行数</th><th>输出组数</th><th>对应查询组合 (gid → 去向)</th></tr>';
+    c.units.forEach((u,ui)=>{
+      const src = ui==0 ? '排序后扫描原始数据' : '由上一粒度 ('+c.units[ui-1].cols.join(', ')+') 的结果汇总';
+      const insts = u.instances.map(i=>{
+        const t=d.plan.instances[i];
+        return '('+t.cols.join(', ')+') gid='+t.gid+' → '+t.dest;
+      }).join('<br>');
+      h += `<tr><td>(${u.cols.join(', ')})</td><td>${esc(src)}</td><td>${u.rowsIn}</td><td>${u.groupsOut}</td><td>${insts}</td></tr>`;
+    });
+    h += '</table></div>';
+  });
+  document.getElementById('plan').innerHTML = h;
+  const names = Object.keys(d.outputs);
+  let tabs = '<div class="tabs">', body='';
+  names.forEach((n,i)=>{
+    tabs += `<button class="${i==0?'on':''}" data-tab="${esc(n)}">${esc(n)} (${d.outputs[n].total})</button>`;
+  });
+  tabs += '</div>';
+  names.forEach((n,i)=>{
+    const o = d.outputs[n];
+    body += `<div class="tab" id="tab_${i}" style="display:${i==0?'block':'none'}">`;
+    if(o.truncated) body += `<div class="note">仅显示前 ${o.rows.length} 行, 共 ${o.total} 行</div>`;
+    body += '<table><tr>' + o.columns.map(c=>'<th>'+esc(c)+'</th>').join('') + '</tr>';
+    const U = d.plan.universe.length;
+    o.rows.forEach(r=>{
+      const gid = r[1+U];
+      body += '<tr>' + r.map((v,ci)=>{
+        if(v===null){
+          if(ci>=1 && ci<1+U){
+            const bit = (gid >> (ci-1)) & 1;
+            return bit ? '<td class="aggnull">（汇总）</td>' : '<td class="datanull">NULL</td>';
+          }
+          return '<td class="datanull">NULL</td>';
+        }
+        return '<td>'+esc(v)+'</td>';
+      }).join('') + '</tr>';
+    });
+    body += '</table></div>';
+  });
+  document.getElementById('outputs').innerHTML = tabs + body;
+  document.querySelectorAll('.tabs button').forEach((b,i)=>{
+    b.onclick = ()=>{
+      document.querySelectorAll('.tab').forEach(t=>t.style.display='none');
+      document.getElementById('tab_'+i).style.display='block';
+      document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
+      b.classList.add('on');
+    };
+  });
+}
+document.getElementById('run').onclick = run;
+loadSchema();
+run();
+</script>
+</body>
+</html>
